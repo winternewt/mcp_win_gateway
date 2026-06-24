@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "just-prs": {
+      "command": "uvx",
+      "args": ["warmcp@latest", "just-prs-mcp@latest", "stdio"],
+      "env": {
+        "PRS_MCP_MODE": "essentials",
+        "MCP_TIMEOUT": "300000",
+        "PYTHONUNBUFFERED": "1"
+      }
+    }
+  }
+}

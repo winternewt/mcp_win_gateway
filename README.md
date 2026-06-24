@@ -1,81 +1,84 @@
-# warmcp (POC)
+# warmcp
 
-Proof-of-concept for surviving the **~60s hard MCP startup timeout** Claude
-Desktop applies on Windows. A server launched as `uvx some-pkg@latest` can
-exceed that budget just downloading/building deps on a cold start, and the
-client kills it before it serves a single tool.
+A transparent **warm-start gateway** for slow-to-boot MCP servers.
 
-The intended fix is a thin proxy that:
+On Windows, Claude Desktop hard-kills an MCP server that doesn't come up within
+~60 s. A server launched as `uvx some-pkg@latest` routinely blows that budget on
+a cold start (downloading/building dependencies) and is killed before it serves
+a single tool.
 
-1. launches **instantly** and exposes a stub `mcp_status` tool,
-2. boots the real (slow) server in the background, and
-3. once ready, **swaps in the real tools** and emits
-   `notifications/tools/list_changed` so the client re-reads `tools/list`.
+warmcp wraps such a server:
 
-This is all standard MCP — the server advertises `tools.listChanged` and
-sends the list-changed notification. **This repo validates only that
-mechanism.** It does not proxy anything yet.
+1. It **starts instantly** and exposes a `warmcp_status` tool.
+2. It boots the real child (`uvx <your args>`) in the **background**.
+3. The moment the child is ready, it **mirrors the child's entire surface**
+   (tools + resources + prompts) verbatim and notifies the client via
+   `notifications/*_list_changed` — so the client picks them up with no
+   reconnect.
+4. If the child fails to start, hangs, or crashes, the gateway degrades to a
+   `warmcp_crash_report` tool instead of vanishing.
 
-## What it does
+The tool list refresh is standard MCP (`tools.listChanged`) and is validated
+against real clients (Claude Code / Claude Desktop).
 
-- Starts immediately with one tool: `mcp_status` (reports "loading" + seconds
-  left).
-- After `WARMCP_SWAP_DELAY` seconds (default **60**), removes the stub,
-  registers `tool_a` + `tool_b`, and notifies the client.
+## Usage
 
-If the client picks up `tool_a`/`tool_b` without a reconnect, the standard
-works and the proxy approach is viable. If not, scrap it.
+Wrap any `uvx`-launched server by inserting `warmcp@latest` before it. The rest
+of the arg line becomes the child command under `uvx`:
 
-## How the swap is wired (FastMCP specifics)
+```jsonc
+{
+  "mcpServers": {
+    "just-prs": {
+      "command": "uvx",
+      "args": ["warmcp@latest", "just-prs-mcp@latest", "stdio"],
+      "env": { "PRS_MCP_MODE": "essentials", "MCP_TIMEOUT": "300000", "PYTHONUNBUFFERED": "1" }
+    }
+  }
+}
+```
 
-- FastMCP advertises `tools.listChanged` automatically, but `add_tool` /
-  `remove_tool` do **not** emit the notification — we send it explicitly via
-  `ctx.session.send_tool_list_changed()`.
-- The notification needs a live session, and the swap fires outside any
-  request. `SwapTimerMiddleware.on_list_tools` grabs the session on the
-  client's first `tools/list` (sent right after `initialize`) and starts a
-  one-shot timer.
+`warmcp` inherits and passes the full environment through to the child, so the
+child's own vars (`PRS_MCP_MODE`, …) work unchanged.
 
-## Run the automated test
+Local (pre-publish) form, running from a checkout:
+
+```jsonc
+{
+  "mcpServers": {
+    "just-prs": {
+      "command": "uv",
+      "args": ["run", "--directory", "/path/to/warmcp", "warmcp", "just-prs-mcp@latest", "stdio"]
+    }
+  }
+}
+```
+
+## States
+
+| State        | Surface (prod)                       | + with `WARMCP_DEBUG`                          |
+|--------------|--------------------------------------|------------------------------------------------|
+| starting     | `warmcp_status`                      | `warmcp_stdout`, `warmcp_stderr`               |
+| ready        | the child's tools/resources/prompts  | + `warmcp_stdout`, `warmcp_stderr`, `warmcp_metrics` |
+| restarting   | `warmcp_status`                      | + `warmcp_stdout`, `warmcp_stderr`, postmortem `warmcp_crash_report` |
+| dead         | `warmcp_crash_report`                | + `warmcp_stdout`, `warmcp_stderr`             |
+
+"Ready" means the child initialized **and** its tools/resources/prompts could be
+listed — not merely that it answered the MCP handshake.
+
+## Environment
+
+| Var | Default | Meaning |
+|-----|---------|---------|
+| `WARMCP_TIMEOUT` | `600000` | ms; max time for **one** start attempt to become ready. Halting-problem guard, not a fixed timer. |
+| `WARMCP_DEBUG` | off | Expose `warmcp_stdout`/`warmcp_stderr` (and `warmcp_metrics` once ready) alongside the child; surface crash diagnostics even when a restart recovers. |
+| `WARMCP_RESTART_ON_FAILURE` | `0` | Applies to **post-ready** crashes only. `0` = unlimited restart, `N>0` = up to N attempts then crash_report, `<0` = report-only. A *failed start* is always terminal regardless. |
+| `WARMCP_CHILD_COMMAND` | `uvx` | Command used to spawn the child (override for local testing). |
+
+## Develop / test
 
 ```bash
 uv sync
-uv run pytest -s          # spawns the server over real stdio, asserts the swap
+uv run pytest -s        # end-to-end tests over real stdio with a dummy child
+uv run ruff check .
 ```
-
-The test sets `WARMCP_SWAP_DELAY=3` so it finishes in a few seconds.
-
-## Validate manually in Claude Desktop
-
-Add to `claude_desktop_config.json` (use a short delay so you don't wait a
-full minute):
-
-```json
-{
-  "mcpServers": {
-    "warmcp-poc": {
-      "command": "uvx",
-      "args": ["warmcp@latest"],
-      "env": { "WARMCP_SWAP_DELAY": "10" }
-    }
-  }
-}
-```
-
-Or run from a local checkout instead of PyPI:
-
-```json
-{
-  "mcpServers": {
-    "warmcp-poc": {
-      "command": "uv",
-      "args": ["run", "--directory", "C:\\path\\to\\warmcp", "warmcp"],
-      "env": { "WARMCP_SWAP_DELAY": "10" }
-    }
-  }
-}
-```
-
-Restart Claude Desktop. Initially only `mcp_status` should be listed; ~10s
-later the tool list should refresh to `tool_a` + `tool_b` **without** a
-reconnect. That refresh is the signal the proxy plan is sound.

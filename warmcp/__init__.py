@@ -1,5 +1,5 @@
-"""warmcp: POC for surviving Windows MCP cold-start timeouts (warm start)."""
+"""warmcp: transparent warm-start gateway for slow-to-boot MCP servers."""
 
-from warmcp.server import main, mcp
+from warmcp.server import build_gateway, main
 
-__all__ = ["main", "mcp"]
+__all__ = ["build_gateway", "main"]
